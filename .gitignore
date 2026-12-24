@@ -1,0 +1,35 @@
+# ---- Personal and secret: never commit these ----
+# Passwords, Telegram token, Outlook sign-in, list of jobs applied to
+private/
+# Resume, profile, saved answers, screenshots, page contents
+workspace/
+# Claude token and server settings (env.example is the safe blank version)
+.env
+.env.*
+*.env
+
+# Safety net, in case one of these ends up in another folder
+telegram.json
+state.json
+applied.txt
+answers.txt
+profile.txt
+*.pdf
+*.doc
+*.docx
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.pem
+*.key
+*.zip
+
+# ---- Clutter ----
+venv/
+.venv/
+node_modules/
+__pycache__/
+*.pyc
+*.log
+.DS_Store

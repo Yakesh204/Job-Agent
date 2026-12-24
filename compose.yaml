@@ -1,0 +1,38 @@
+services:
+  job-agent:
+    build: .
+    image: job-agent
+    init: true
+    restart: unless-stopped
+    stop_signal: SIGINT        # lets it text you "I'm off" and close the browser properly
+    stop_grace_period: 30s
+    env_file: .env
+
+    # To submit without asking you first, remove the # below.
+    # command: ["python", "phone.py", "--auto"]
+
+    ports:
+      # Lets devices on your home network open the viewer. Never forward this
+      # port on your router: that would open it to the whole internet.
+      - "0.0.0.0:6080:6080"
+
+    volumes:
+      - ./workspace:/app/workspace   # resume, profile, saved answers
+      - ./private:/app/private       # passwords and sign-ins
+
+    shm_size: 1gb                    # the browser crashes on big pages without this
+    mem_limit: 3g
+    pids_limit: 1000
+
+    # The browser visits sites you don't control, so give it as little as possible.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, NET_ADMIN, SETUID, SETGID, SETPCAP]  # only for starting and stopping
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./seccomp.json       # lets the browser use its own sandbox
+      # Ubuntu 23.10 or newer: only if startup says it can't create the sandbox,
+      # remove the # below.
+      # - apparmor=unconfined
+
+    logging:
+      options: {max-size: "5m", max-file: "2"}

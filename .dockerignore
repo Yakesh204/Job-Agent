@@ -1,0 +1,7 @@
+# Only the code goes into the image. Your files and passwords stay out of it.
+*
+!agent.py
+!phone.py
+!start.sh
+!browser-policy.json
+!scripts/*.py
