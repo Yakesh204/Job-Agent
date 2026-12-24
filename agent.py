@@ -5,6 +5,7 @@ Usage: python agent.py "https://link-to-the-apply-page"
 
 Without --auto, it shows you a summary and waits for your OK before submitting.
 It offers to write a cover letter first. Submitted jobs are listed in private/applications.csv.
+Everything else made while applying, such as screenshots and cover letters, is deleted at the end.
 """
 import argparse
 import asyncio
@@ -30,6 +31,7 @@ from claude_agent_sdk import (
     HookMatcher,
     ResultMessage,
     TextBlock,
+    ToolUseBlock,
     create_sdk_mcp_server,
     tool,
 )
@@ -70,6 +72,7 @@ BROWSER_TOOLS = [
 STARTED = datetime.now()
 outcome = {}  # filled in by the finish tool
 current_job = {}  # the link, company and job title being worked on
+made_files = set()  # files the agent made during this application, deleted afterwards
 open_questions = 0  # questions still waiting for your answer
 
 
@@ -372,6 +375,7 @@ async def write_file(args):
         if path.suffix.lower() == ".pdf":  # such as the transcript, and plain text isn't a PDF anyway
             raise PermissionError("This tool can't write PDFs. For a cover letter, use save_cover_letter")
         path.parent.mkdir(parents=True, exist_ok=True)
+        made_files.add(path)
         path.write_text(args["content"], encoding="utf-8")
         return reply(f"Saved {args['path']}")
     except Exception as error:
@@ -551,6 +555,35 @@ def check_script(filename, what):
     return False
 
 
+def note_browser_file(tool_input):
+    """Remember a file the browser was told to save, such as a screenshot."""
+    name = tool_input.get("filename")
+    if name:
+        try:
+            made_files.add(safe_path(name))
+        except (PermissionError, ValueError, TypeError):
+            pass  # the browser can't save there either
+
+
+def clean_up():
+    """Delete what the agent made while applying. Your own files and the history lists stay."""
+    keep = {path.resolve() for path in (RESUME, TRANSCRIPT, PROFILE, ANSWERS)}
+    for folder in (PAGE_FILES, LETTERS):
+        shutil.rmtree(folder, ignore_errors=True)
+    for path in made_files - keep:
+        try:
+            # Anything not changed since the start is yours: the agent named it but never wrote it.
+            if path.is_file() and path.stat().st_mtime >= STARTED.timestamp():
+                path.unlink()
+            folder = path.parent
+            while folder != WORKSPACE.resolve() and folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
+                folder = folder.parent
+        except OSError as error:
+            print(f"Couldn't delete {path}: {error}")
+    made_files.clear()
+
+
 def ask_for_points():
     """Offer a cover letter, and return your bullet points or None."""
     if not sys.stdin.isatty():
@@ -574,7 +607,7 @@ async def apply(url, auto, letter_points=None):
     current_job.clear()
     current_job["url"] = url
     check_password()
-    shutil.rmtree(PAGE_FILES, ignore_errors=True)
+    clean_up()  # in case the last run was cut off
     print("Checking your email and messages...")
     my_tools = [ask_user, finish, list_files, read_file, write_file]
     my_tools += [check_history, save_account, save_cover_letter]
@@ -613,6 +646,7 @@ async def apply(url, auto, letter_points=None):
         disallowed_tools=["mcp__browser__browser_run_code_unsafe"],
         hooks={"PreToolUse": [HookMatcher(matcher="mcp__browser__.*", hooks=[hold_browser])]},
         max_turns=MAX_TURNS,
+        extra_args={"no-session-persistence": None},  # don't keep a record of the run in ~/.claude
         env={
             "MAX_MCP_OUTPUT_TOKENS": "100000",  # long forms make big page snapshots
             # Wait for your answers (up to an hour) instead of carrying on without them.
@@ -632,6 +666,8 @@ async def apply(url, auto, letter_points=None):
                 for block in message.content:
                     if isinstance(block, TextBlock) and block.text.strip():
                         print(f"  {block.text.strip()}")
+                    elif isinstance(block, ToolUseBlock) and block.name.startswith("mcp__browser__"):
+                        note_browser_file(block.input)
             elif isinstance(message, ResultMessage) and message.is_error:
                 outcome.setdefault("submitted", False)
                 outcome.setdefault("details", message.result or message.subtype)
@@ -654,6 +690,8 @@ def main():
         sys.exit(asyncio.run(apply(args.url, args.auto, ask_for_points())))
     except KeyboardInterrupt:
         sys.exit("\nStopped.")
+    finally:
+        clean_up()
 
 
 if __name__ == "__main__":

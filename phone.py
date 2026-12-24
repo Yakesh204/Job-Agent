@@ -442,7 +442,13 @@ class Bot:
         return process.returncode == 0
 
     async def run_one(self, url):
-        """Apply for one job and return the message to text you."""
+        """Apply for one job, delete what was made along the way, and return the message to text you."""
+        try:
+            return await self.apply_to(url)
+        finally:
+            agent.clean_up()  # after the confirmation screenshot has been sent to you
+
+    async def apply_to(self, url):
         agent.STARTED = datetime.now()
         agent.outcome.clear()
         points = self.points.pop(url, None)
