@@ -2,6 +2,8 @@
 *
 !agent.py
 !phone.py
+!history.py
+!cover_letter.py
 !start.sh
 !browser-policy.json
 !scripts/*.py

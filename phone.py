@@ -4,7 +4,8 @@ First time:  python phone.py --setup
 After that:  python phone.py          (leave it running)
              python phone.py --auto   (submits without asking you first)
 
-Text the bot a job link and it applies. When it needs you, it texts you back.
+Text the bot a job link and it applies. It offers to write a cover letter first.
+When it needs you, it texts you back.
 """
 import argparse
 import asyncio
@@ -22,6 +23,7 @@ import urllib.request
 from datetime import datetime
 
 import agent
+import history
 
 # ---------------------------------------------------------------- settings
 ANSWER_WAIT = 50 * 60  # seconds to wait for your reply before giving up on a job
@@ -37,7 +39,8 @@ SUBMIT = object()  # what a tap on Submit returns; typed text can never equal it
 LINK = re.compile(r"https?://[^\s<>\"]+")
 
 HELP = (
-    "Send me a job link and I'll apply. Send several and I'll do them one at a time.\n\n"
+    "Send me a job link and I'll apply. Send several and I'll do them one at a time.\n"
+    "I'll ask if you want a cover letter before I start each one.\n\n"
     "/status - what I'm working on\n"
     "/stop - stop the current application\n"
     "/help - show this"
@@ -116,6 +119,8 @@ def buttons(*choices):
 class Bot:
     def __init__(self, token, owner, auto):
         self.token, self.owner, self.auto = token, owner, auto
+        self.choosing = {}        # links waiting for your cover letter choice, by button number
+        self.points = {}          # your cover letter bullet points, by link
         self.waiting = []         # links still to do
         self.current = None       # link being worked on
         self.task = None
@@ -242,9 +247,10 @@ class Bot:
         if (message.get("from") or {}).get("id") != self.owner or message["chat"]["type"] != "private":
             return
         text = (message.get("text") or message.get("caption") or "").strip()
-        await self.handle_text(text, message["message_id"])
+        reply_to = (message.get("reply_to_message") or {}).get("message_id")
+        await self.handle_text(text, message["message_id"], reply_to)
 
-    async def handle_text(self, text, message_id):
+    async def handle_text(self, text, message_id, reply_to=None):
         command = text.lower().split("@")[0]
         if command in ("/stop", "stop"):
             await self.stop()
@@ -256,6 +262,24 @@ class Bot:
             await self.send("I can only read text. Send me a job link or type your answer.")
         elif command.startswith("again ") and LINK.search(text):
             await self.add_links(text, again=True)
+        elif letter := self.letter_for(text, reply_to):
+            choices = []
+            if reply_to != self.choosing[letter]["prompt"]:  # a direct reply is always the points
+                if self.question and message_id > self.question["message"]:
+                    choices.append(("My answer", "answer"))
+                if LINK.search(text):
+                    choices.append(("Another job", "job"))
+            if choices:
+                self.held = {
+                    "number": secrets.token_hex(4), "text": text, "letter": letter,
+                    "question": self.question and self.question["number"],
+                }
+                await self.send("Is that for your cover letter, or something else?", buttons(*(
+                    (label, f"{action}:{self.held['number']}")
+                    for label, action in [("Cover letter", "points"), *choices]
+                )))
+            else:
+                await self.take_points(letter, text)
         elif self.question and message_id > self.question["message"]:
             if LINK.search(text):
                 # Could be an answer (your portfolio) or another job, so check.
@@ -295,6 +319,18 @@ class Bot:
                 note = "Got it"
             else:
                 note = "That question has closed"
+        elif held and number == held["number"] and action == "points":
+            self.held = None
+            if held["letter"] in self.choosing:
+                await self.take_points(held["letter"], held["text"])
+        elif number in self.choosing and action == "letter":
+            job = self.choosing[number]
+            job["prompt"] = await self.send(
+                f"Send me your bullet points for the cover letter, all in one message:\n{job['url']}\n\n"
+                "Changed your mind? Send skip to go without one."
+            )
+        elif number in self.choosing and action == "noletter":
+            await self.start_job(self.choosing.pop(number)["url"])
         else:
             note = "That button has expired"
         try:
@@ -314,20 +350,57 @@ class Bot:
             for line in APPLIED.read_text(encoding="utf-8").splitlines():
                 date, _, url = line.partition("\t")
                 done[url] = date
+        done.update(history.applied_links())  # also has the ones you sent from the computer
         for url in dict.fromkeys(link.rstrip(".,;:!?)]}'") for link in LINK.findall(text)):
             if url == self.current or url in self.waiting:
                 await self.send(f"That one's already on my list:\n{url}")
             elif url in done and not again:
                 await self.send(f"You applied to that one on {done[url]}. To apply again, send:\nagain {url}")
             else:
-                self.waiting.append(url)
-                ahead = len(self.waiting) - 1 + bool(self.current)
-                await self.send(f"Got it. {ahead} ahead of it." if ahead else "Got it. Starting now.")
-                self.wake.set()
+                await self.offer_letter(url)
+
+    async def offer_letter(self, url):
+        """Ask whether to write a cover letter. The job starts once you've chosen."""
+        for number in [n for n, job in self.choosing.items() if job["url"] == url]:
+            del self.choosing[number]  # you sent the link again, so only the new buttons count
+        number = secrets.token_hex(4)
+        self.choosing[number] = {"url": url, "prompt": None}
+        await self.send(f"Want a cover letter with this one?\n{url}", buttons(
+            ("Write one", f"letter:{number}"), ("No cover letter", f"noletter:{number}"),
+        ))
+
+    def letter_for(self, text, reply_to):
+        """Which cover letter this text has the points for, if any."""
+        asked = {job["prompt"]: number for number, job in self.choosing.items() if job["prompt"]}
+        if reply_to in asked:
+            return asked[reply_to]
+        if not asked or (self.question and reply_to == self.question["message"]):
+            return None
+        if not LINK.sub("", text).strip():
+            return None  # nothing but links, so it's another job
+        return asked[max(asked)]  # the one asked about last
+
+    async def take_points(self, number, text):
+        url = self.choosing.pop(number)["url"]
+        if text.lower().strip(".! ") == "skip":
+            await self.start_job(url)
+        else:
+            self.points[url] = text
+            await self.start_job(url, "Got your points. ")
+
+    async def start_job(self, url, note="Got it. "):
+        self.waiting.append(url)
+        self.wake.set()
+        ahead = len(self.waiting) - 1 + bool(self.current)
+        await self.send(note + (f"{ahead} ahead of it." if ahead else "Starting now.") + f"\n{url}")
 
     def status(self):
+        undecided = [
+            "Waiting for your cover letter " + ("points" if job["prompt"] else "choice") + f":\n{job['url']}"
+            for job in self.choosing.values()
+        ]
         if not self.current:
-            return "Nothing running. Send me a job link."
+            return "\n\n".join(["Nothing running."] + undecided if undecided else ["Nothing running. Send me a job link."])
         lines = [f"Working on:\n{self.current}"]
         if self.question:
             lines.append("I'm waiting for your answer to my last question.")
@@ -335,6 +408,7 @@ class Bot:
             lines.append(f"Watch: {screen_link()}")
         if self.waiting:
             lines.append("Up next:\n" + "\n".join(self.waiting))
+        lines += undecided
         return "\n\n".join(lines)
 
     async def stop(self):
@@ -371,6 +445,7 @@ class Bot:
         """Apply for one job and return the message to text you."""
         agent.STARTED = datetime.now()
         agent.outcome.clear()
+        points = self.points.pop(url, None)
         self.last_photo = time.time()
         problem = "the agent stopped before finishing"
         try:
@@ -378,7 +453,7 @@ class Bot:
             self.scripts_ok["latest_outlook.py"] = await self.check_script("latest_outlook.py", "Outlook email")
             if ON_MAC:
                 self.scripts_ok["latest_messages.py"] = await self.check_script("latest_messages.py", "text messages")
-            await agent.apply(url, self.auto)
+            await agent.apply(url, self.auto, points)
         except SystemExit as error:  # how agent.py reports a setup problem
             problem = str(error)
         except Exception as error:
@@ -444,7 +519,8 @@ class Bot:
         finally:
             worker.cancel()
             await asyncio.wait({worker})
-            left = " I hadn't started:\n" + "\n".join(self.waiting) if self.waiting else ""
+            unstarted = self.waiting + [job["url"] for job in self.choosing.values()]
+            left = " I hadn't started:\n" + "\n".join(unstarted) if unstarted else ""
             try:
                 telegram(self.token, "sendMessage", wait=5, chat_id=self.owner, text=f"I'm off.{left}")
             except TelegramError:

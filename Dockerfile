@@ -33,7 +33,7 @@ COPY browser-policy.json /etc/chromium/policies/managed/agent.json
 COPY browser-policy.json /etc/opt/chrome/policies/managed/agent.json
 COPY browser-policy.json /etc/opt/chrome_for_testing/policies/managed/agent.json
 
-COPY agent.py phone.py ./
+COPY agent.py phone.py history.py cover_letter.py ./
 COPY scripts/ scripts/
 COPY --chmod=755 start.sh /usr/local/bin/start.sh
 

@@ -4,6 +4,7 @@ Usage: python agent.py "https://link-to-the-apply-page"
        python agent.py "https://link-to-the-apply-page" --auto
 
 Without --auto, it shows you a summary and waits for your OK before submitting.
+It offers to write a cover letter first. Submitted jobs are listed in private/applications.csv.
 """
 import argparse
 import asyncio
@@ -34,6 +35,9 @@ from claude_agent_sdk import (
 )
 from pypdf import PdfReader
 
+import cover_letter
+import history
+
 # ---------------------------------------------------------------- settings
 MODEL = "claude-sonnet-5-6"
 MAX_TURNS = 300        # long applications take a lot of steps
@@ -45,6 +49,8 @@ HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE / "scripts"
 WORKSPACE = HERE / "workspace"  # the only folder the agent can use
 RESUME = WORKSPACE / "resume.pdf"
+TRANSCRIPT = WORKSPACE / "transcript.pdf"  # optional; attached only when a job asks for it
+LETTERS = WORKSPACE / "cover-letters"
 PROFILE = WORKSPACE / "profile.txt"
 ANSWERS = WORKSPACE / "answers.txt"  # your reusable answers from earlier runs
 PAGE_FILES = WORKSPACE / "browser-files"  # page contents; cleared on every run
@@ -63,6 +69,7 @@ BROWSER_TOOLS = [
 
 STARTED = datetime.now()
 outcome = {}  # filled in by the finish tool
+current_job = {}  # the link, company and job title being worked on
 open_questions = 0  # questions still waiting for your answer
 
 
@@ -216,8 +223,97 @@ async def confirm_submit(args):
 async def finish(args):
     if open_questions:
         return reply("The applicant hasn't answered your question yet. Wait for it.", error=True)
+    if args["submitted"] and not outcome.get("submitted"):
+        remember_application()
     outcome.update(args)
     return reply("Recorded. You can stop now.")
+
+
+# ------------------------------------------- past applications and accounts
+def remember_application():
+    link = current_job.get("url", "")
+    try:
+        history.save_application(
+            current_job.get("company") or history.host(link), current_job.get("title", ""), link
+        )
+    except OSError as error:
+        print(f"Couldn't add this to {history.APPLICATIONS}: {error}")
+
+
+@tool(
+    "check_history",
+    "Look up the applicant's past applications to this company, and the job-site accounts they "
+    "already have. Call this as soon as you know the company and job title, and always before "
+    "signing in or creating an account. site is the address of the page you are on.",
+    {"company": str, "job_title": str, "site": str},
+)
+async def check_history(args):
+    current_job.update(company=args["company"].strip(), title=args["job_title"].strip())
+    try:
+        applications, accounts = history.look_up(args["company"], args["site"])
+    except OSError as error:
+        return reply(f"Could not read the history: {error}", error=True)
+    lines = ["PAST APPLICATIONS TO THIS COMPANY"]
+    lines += [f"- {r['Date']}: {r['Job title']} at {r['Company']}" for r in applications] or ["(none)"]
+    lines.append("\nACCOUNTS THE APPLICANT ALREADY HAS")
+    lines += [f"- {r['Site']} (made for {r['Company']}), email {r['Email']}" for r in accounts] or ["(none)"]
+    return reply("\n".join(lines))
+
+
+@tool(
+    "save_account",
+    "Remember that the applicant has an account on this job site. Call this right after you create "
+    "an account or sign in successfully. site is the address of the page you are on.",
+    {"site": str},
+)
+async def save_account(args):
+    if not current_job.get("company"):
+        return reply("Call check_history first, so the company name is known.", error=True)
+    try:
+        new = history.save_account(current_job["company"], args["site"], profile_value("Email"))
+    except (OSError, ValueError) as error:
+        return reply(str(error), error=True)
+    return reply("Saved." if new else "It was already saved.")
+
+
+# ------------------------------------------------------------ cover letters
+def profile_value(name):
+    for line in PROFILE.read_text(encoding="utf-8").splitlines():
+        if line.lower().startswith(f"{name.lower()}:"):
+            return line.split(":", 1)[1].strip()
+    return ""
+
+
+def file_name(text):
+    return re.sub(r"[^\w-]+", "_", text).strip("_")[:50] or "job"
+
+
+@tool(
+    "save_cover_letter",
+    "Turn a finished cover letter into PDFs: one with only the letter, and one with the letter "
+    "followed by the resume. text runs from the greeting to the applicant's name at the end, with "
+    "a blank line between paragraphs. The name, contact details and date are added at the top for you.",
+    {"text": str},
+)
+async def save_cover_letter(args):
+    if not current_job.get("company"):
+        return reply("Call check_history first, so the company name is known.", error=True)
+    blank = re.search(r"\[[^\]\n]*\]", args["text"])
+    if blank:
+        return reply(f"Replace {blank.group()} with the real words, or leave it out.", error=True)
+    try:
+        name = f"{profile_value('First name')} {profile_value('Last name')}"
+        contact = "  |  ".join(filter(None, map(profile_value, ("Email", "Phone", "LinkedIn"))))
+        folder = LETTERS / f"{datetime.now():%Y-%m-%d}_{file_name(current_job['company'])}_{file_name(current_job['title'])}"
+        alone = folder / f"{file_name(name)}_Cover_Letter.pdf"
+        joined = folder / f"{file_name(name)}_Cover_Letter_and_Resume.pdf"
+        pages = cover_letter.make_letter(alone, name, contact, args["text"])
+        cover_letter.join(joined, alone, RESUME)
+    except Exception as error:
+        return reply(f"Could not make the cover letter: {error}", error=True)
+    if pages > 1:
+        return reply(f"It runs to {pages} pages. Shorten it to fit on one, then save it again.", error=True)
+    return reply(f"Saved.\nLetter only: {alone}\nLetter and resume in one file: {joined}")
 
 
 # ------------------------------------------- file tools, locked to WORKSPACE
@@ -273,6 +369,8 @@ async def write_file(args):
         path = safe_path(args["path"])
         if path in (RESUME.resolve(), PROFILE.resolve(), ANSWERS.resolve()):
             raise PermissionError("That file belongs to the applicant and can't be changed")
+        if path.suffix.lower() == ".pdf":  # such as the transcript, and plain text isn't a PDF anyway
+            raise PermissionError("This tool can't write PDFs. For a cover letter, use save_cover_letter")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(args["content"], encoding="utf-8")
         return reply(f"Saved {args['path']}")
@@ -337,6 +435,65 @@ REVIEW_RULE = (
 )
 AUTO_RULE = "Before the final submit button, check the whole application once more, then submit it."
 
+HISTORY_RULES = """
+Applying to the same company again
+- As soon as you know the company and job title, call check_history. If the application then moves to \
+a different site, call it again with the new address before you sign in or create an account.
+- If it lists an account for this company, sign in with that email and JOB_PASSWORD, even if you could \
+apply as a guest. Don't create another account. If signing in fails twice, call ask_user.
+- An account on the same site made for a different company may or may not work here. Try it once \
+before creating a new one.
+- If it lists past applications but no account, and the site needs an account, try signing in once \
+before creating one.
+- Right after you create an account or sign in, call save_account.
+- A past application for a different job is not a reason to stop.
+"""
+
+TRANSCRIPT_RULES = """
+Transcript
+- The transcript is at {transcript}. Attach it only where the application asks for a transcript, \
+whether required or optional, the same way as the resume. If it must be an official one, call ask_user.
+"""
+
+NO_TRANSCRIPT_RULES = """
+Transcript
+- There is no transcript file. If one is required, call ask_user and ask the applicant to save it \
+as {transcript}, then attach it.
+"""
+
+LETTER_RULES = """
+Cover letter
+- The applicant wants a cover letter and gave you COVER LETTER POINTS. Read the job post, then turn the \
+points into a complete letter of about 250 to 350 words. Work in every point, connect them to what this \
+job needs, and back them up from the resume. The points are facts from the applicant, but don't add \
+others or exaggerate them.
+- Write naturally, in the applicant's voice, with no headings, bullet points or stock phrases. If no \
+contact person is named, start with "Dear Hiring Manager,".
+- Call save_cover_letter, then use the first of these that the application allows:
+  1. A place to upload a cover letter, or other supporting documents: attach the letter-only file there \
+and the normal resume in the resume spot.
+  2. A text box for a cover letter: paste the letter's text.
+  3. Only a resume upload: attach the file with the letter and resume together, instead of the normal \
+resume. If the resume is already attached, replace it.
+- Use only one of these. If none is possible, carry on without the letter and say so when you finish.
+- If you call confirm_submit, include the full text of the letter and how it was attached. If the \
+applicant wants it changed, save it again and attach the new file in place of the old one.
+"""
+
+NO_LETTER_RULES = """
+Cover letter
+- The applicant didn't ask for a cover letter, so leave it out if it's optional. If it's required, \
+write one, call save_cover_letter to make the PDF, and attach the letter-only file or paste the text.
+"""
+
+
+def extra_rules(letter_points):
+    return (
+        HISTORY_RULES
+        + (TRANSCRIPT_RULES if TRANSCRIPT.is_file() else NO_TRANSCRIPT_RULES).format(transcript=TRANSCRIPT)
+        + (LETTER_RULES if letter_points else NO_LETTER_RULES)
+    )
+
 
 # ------------------------------------------------------------ before starting
 def check_files():
@@ -394,13 +551,33 @@ def check_script(filename, what):
     return False
 
 
+def ask_for_points():
+    """Offer a cover letter, and return your bullet points or None."""
+    if not sys.stdin.isatty():
+        return None
+    print("Want a cover letter? Type your bullet points, one per line, then press Enter on an empty line.")
+    print("To go without one, just press Enter.")
+    lines = []
+    try:
+        while line := input("> ").strip():
+            lines.append(line)
+    except EOFError:
+        pass
+    return "\n".join(lines) or None
+
+
 # ------------------------------------------------------------------- agent
-async def apply(url, auto):
+async def apply(url, auto, letter_points=None):
     details = check_files()
+    if letter_points:
+        details += f"\n\nCOVER LETTER POINTS\n{letter_points}"
+    current_job.clear()
+    current_job["url"] = url
     check_password()
     shutil.rmtree(PAGE_FILES, ignore_errors=True)
     print("Checking your email and messages...")
     my_tools = [ask_user, finish, list_files, read_file, write_file]
+    my_tools += [check_history, save_account, save_cover_letter]
     if check_script("latest_outlook.py", "Outlook email"):
         my_tools.append(get_email_code)
     if check_script("latest_messages.py", "text messages"):
@@ -413,7 +590,7 @@ async def apply(url, auto):
         cwd=WORKSPACE,
         system_prompt=INSTRUCTIONS.format(
             resume=RESUME, submit_rule=AUTO_RULE if auto else REVIEW_RULE
-        ),
+        ) + extra_rules(letter_points),
         mcp_servers={
             "mine": create_sdk_mcp_server("mine", tools=my_tools),
             "browser": {
@@ -474,7 +651,7 @@ def main():
     if not args.url.startswith(("https://", "http://")):
         parser.error("the link must start with https://")
     try:
-        sys.exit(asyncio.run(apply(args.url, args.auto)))
+        sys.exit(asyncio.run(apply(args.url, args.auto, ask_for_points())))
     except KeyboardInterrupt:
         sys.exit("\nStopped.")
 
